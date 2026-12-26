@@ -1,205 +1,160 @@
 # Hospital Bulk Processing System
 
-A high-performance, fault-tolerant **FastAPI** service for bulk-importing hospitals from CSV files into the upstream [Hospital Directory API](https://hospital-directory.onrender.com/docs).
-
-## Highlights
-
-- **Fast bounded async concurrency:** Each upstream `POST /hospitals/` takes ~5.3s. Using a shared `httpx.AsyncClient` connection pool + `asyncio.Semaphore(10)`, a 20-hospital CSV finishes in **~11 seconds** instead of **~106 seconds** sequentially (~10x speedup, configurable up to 20).
-- **Strict upfront CSV validation:** Validates file size (≤1 MB), UTF-8/BOM encoding, headers (`name`, `address`, optional `phone`), non-empty required fields, and the 20-hospital cap **before** making any upstream HTTP call. Also exposed as a dedicated `POST /hospitals/bulk/validate` pre-flight endpoint.
-- **All-or-nothing batch activation:** Every hospital is created with a shared UUID `creation_batch_id` (`active: false`) and activated atomically via `PATCH /hospitals/batch/{batch_id}/activate` **only** when all rows succeed.
-- **Duplicate-safe timeout reconciliation:** Because upstream `POST /hospitals/` does not deduplicate retries, ambiguous timeouts (`ReadTimeout`, `RemoteProtocolError`, `500`) trigger a reconciliation check against `GET /hospitals/batch/{batch_id}` before retrying—preventing duplicate hospital records.
-- **Resume & Rollback:** Partial failures stay inactive by default so they can be resumed (`POST /hospitals/bulk/{batch_id}/resume`) or rolled back (`DELETE /hospitals/bulk/{batch_id}`), with an optional `?rollback_on_failure=true` flag for automatic cleanup.
-- **Real-time progress tracking:** Supports synchronous `POST /hospitals/bulk` (default, full summary response) and `?async_mode=true` (`202 Accepted`), plus live polling (`GET /hospitals/bulk/{batch_id}`) and WebSocket push updates (`WS /hospitals/bulk/{batch_id}/ws`).
+FastAPI service that imports hospitals in bulk from CSV files (up to 20 rows) into the upstream [Hospital Directory API](https://hospital-directory.onrender.com/docs), with upfront validation, bounded async concurrency, all-or-nothing batch activation, real-time progress tracking, resume, and rollback.
 
 ---
 
-## Architecture
-
-```mermaid
-flowchart TB
-    Client["Client (REST / WebSocket)"]
-
-    subgraph API["API Layer (FastAPI)"]
-        Routes["/hospitals/bulk, /validate, /resume, /ws, /health"]
-        Schemas["Pydantic Schemas"]
-    end
-
-    subgraph Core["Service Layer"]
-        CSV["CSVValidator"]
-        Orch["BatchOrchestrator (Semaphore, Retries, Reconciliation, Resume, Rollback)"]
-    end
-
-    subgraph Infra["Infrastructure Layer"]
-        HTTP["HospitalDirectoryClient (Shared httpx.AsyncClient + Pooling)"]
-        Store["InMemoryBatchStore (BatchStore Protocol, Per-Batch Locks, LRU/TTL, WS Pub/Sub)"]
-    end
-
-    Upstream["Upstream Hospital Directory API"]
-
-    Client --> Routes --> Schemas
-    Routes --> CSV
-    Routes --> Orch
-    Orch --> HTTP --> Upstream
-    Orch --> Store
-```
-
-### Project Layout
-
-```text
-app/
-├── main.py                  # App factory, lifespan (httpx client, store), exception handlers
-├── config.py                # pydantic-settings configuration
-├── api/
-│   ├── deps.py              # FastAPI dependency providers
-│   ├── schemas.py           # External request/response models
-│   └── routes/
-│       ├── health.py        # GET /health
-│       └── bulk.py          # Bulk upload, validate, status, list, resume, rollback, WS
-├── domain/
-│   ├── models.py            # BatchRecord, HospitalRowState, BatchStatus, RowStatus, ProgressEvent
-│   └── exceptions.py        # Typed domain & upstream exceptions
-├── services/
-│   ├── csv_validator.py     # Upfront CSV parsing & validation
-│   └── orchestrator.py      # Concurrency, retry/reconciliation, activation, resume, rollback
-├── clients/
-│   └── hospital_api.py      # Async upstream HTTP client
-└── storage/
-    ├── base.py              # BatchStore Protocol (swap-ready for Redis/Postgres)
-    └── memory.py            # InMemoryBatchStore (per-batch locks, LRU/TTL eviction, WS pub/sub)
-tests/
-├── unit/                    # CSV validator, memory store, upstream client tests
-└── integration/             # Bulk upload, timeout reconciliation, resume, rollback, WS/polling tests
-```
-
----
-
-## API Reference
-
-Interactive OpenAPI docs are available at `/docs` (Swagger UI) and `/redoc`.
-
-| Method & Path | Description |
-|---|---|
-| `GET /health` | Service health check (`?check_upstream=true` also probes upstream) |
-| `POST /hospitals/bulk/validate` | Pre-flight CSV validation without calling upstream |
-| `POST /hospitals/bulk` | Upload CSV & process (`?rollback_on_failure=false&async_mode=false`) |
-| `GET /hospitals/bulk` | List recent batches |
-| `GET /hospitals/bulk/{batch_id}` | Poll live progress and detailed per-row results |
-| `WS /hospitals/bulk/{batch_id}/ws` | Real-time WebSocket progress stream |
-| `POST /hospitals/bulk/{batch_id}/resume` | Resume a `partial_failure` or `activation_failed` batch |
-| `DELETE /hospitals/bulk/{batch_id}` | Rollback a non-activated batch upstream |
-
-### Quick `curl` Examples
-
-**1. Pre-flight validate a CSV**
-```bash
-curl -X POST http://localhost:8000/hospitals/bulk/validate \
-  -F "file=@sample_hospitals.csv"
-```
-
-**2. Bulk upload & activate (synchronous)**
-```bash
-curl -X POST http://localhost:8000/hospitals/bulk \
-  -F "file=@sample_hospitals.csv"
-```
-
-Example response:
-```json
-{
-  "batch_id": "550e8400-e29b-41d4-a716-446655440000",
-  "status": "completed",
-  "total_hospitals": 5,
-  "processed_hospitals": 5,
-  "failed_hospitals": 0,
-  "processing_time_seconds": 5.68,
-  "batch_activated": true,
-  "rolled_back": false,
-  "activation_error": null,
-  "progress_percent": 100.0,
-  "hospitals": [
-    {
-      "row": 1,
-      "hospital_id": 101,
-      "name": "General Hospital",
-      "status": "created_and_activated",
-      "error": null
-    }
-  ]
-}
-```
-
-**3. Async upload + polling / WebSocket**
-```bash
-# Returns 202 Accepted with batch_id, status_url, and ws_url
-curl -X POST "http://localhost:8000/hospitals/bulk?async_mode=true" \
-  -F "file=@sample_hospitals.csv"
-
-# Poll progress
-curl http://localhost:8000/hospitals/bulk/<batch_id>
-```
-
-**4. Resume or Rollback a failed batch**
-```bash
-# Resume only failed/pending rows (or retry activation if activation failed)
-curl -X POST http://localhost:8000/hospitals/bulk/<batch_id>/resume
-
-# Or rollback & delete all staged upstream hospitals for this batch
-curl -X DELETE http://localhost:8000/hospitals/bulk/<batch_id>
-```
-
----
-
-## Local Development
-
-### Using `uv` (recommended) or `pip`
+## Quick Start
 
 ```bash
-# Create virtual environment and install dependencies
+# Local (uv)
 uv venv .venv
 uv pip install --python .venv/bin/python -e ".[dev]"
-
-# Start the server
 .venv/bin/uvicorn app.main:app --reload --port 8000
-```
 
-### Using Docker Compose
-
-```bash
+# Docker
 docker compose up --build
-```
 
----
-
-## Running Tests & Linting
-
-All automated tests mock upstream HTTP traffic via `respx` and never touch the shared public database.
-
-```bash
+# Tests & Lint
 .venv/bin/pytest -v
 .venv/bin/ruff check app tests
 ```
 
+Swagger UI: `http://localhost:8000/docs` · Test matrix: [`docs/TEST_SCENARIOS.md`](docs/TEST_SCENARIOS.md)
+
 ---
 
-## Configuration
+## High-Level Design (HLD)
 
-See [`.env.example`](.env.example) for all environment variables:
+```mermaid
+flowchart LR
+    Client["Client (REST / WebSocket)"]
 
-| Variable | Default | Description |
+    subgraph Service["Hospital Bulk Processing System (FastAPI)"]
+        API["API Layer<br/>Routes & Schemas"]
+        Val["CSVValidator<br/>Upfront Parse & Rules"]
+        Orch["BatchOrchestrator<br/>Semaphore, Retries, Reconcile"]
+        Store["InMemoryBatchStore<br/>Locks, LRU/TTL, WS Pub/Sub"]
+        HTTP["HospitalDirectoryClient<br/>Shared httpx.AsyncClient"]
+    end
+
+    Upstream["Upstream Hospital Directory API<br/>(hospital-directory.onrender.com)"]
+
+    Client --> API
+    API --> Val
+    API --> Orch
+    Orch --> Store
+    Orch --> HTTP
+    HTTP --> Upstream
+```
+
+### Design Choices & Tradeoffs
+
+| Decision | Choice | Why | Tradeoff |
+|---|---|---|---|
+| **Framework** | FastAPI + `httpx.AsyncClient` | Upstream `POST /hospitals/` takes ~5.3s each; native async runs 20 rows in ~11s instead of ~106s. | Requires single-event-loop awareness (no blocking I/O on the loop). |
+| **Concurrency Limit** | Per-batch `Semaphore(10)` + global `Semaphore(20)` | 10x speedup with zero observed contention while protecting upstream from bursts. | Configurable via env (`1..20`); `20` is faster (~5.5s) but hits upstream harder. |
+| **Sync vs Async Upload** | Sync `200 OK` by default; `?async_mode=true` returns `202` | Matches the required bulk response contract out of the box while still supporting real-time polling/WebSocket from millisecond 0. | Long sync requests hold an HTTP connection for ~6–11s. |
+| **State Storage** | `BatchStore` Protocol + `InMemoryBatchStore` (LRU/TTL) | Zero external infra for single-instance deployment; bounded memory (500 batches / 24h TTL). | State is lost on restart and requires 1 worker; swap in Redis/Postgres via `BatchStore` for multi-worker scaling. |
+| **Partial Failure Policy** | Keep batch inactive by default + explicit `DELETE` rollback + `?rollback_on_failure=true` | Enables `POST /resume` without losing already-created rows, while supporting strict auto-rollback when desired. | Staged inactive rows remain upstream until resumed or rolled back. |
+| **Header Validation** | Reject unknown CSV columns strictly (`400`) | Catches typos like `adress` or `phone_number` immediately before hitting upstream. | Callers must trim extra metadata columns before upload. |
+
+---
+
+## Low-Level Design (LLD)
+
+### Folder Structure
+
+```text
+app/
+├── main.py                     # FastAPI app factory, lifespan (httpx pool, store), error handlers
+├── config.py                   # pydantic-settings env config
+├── api/
+│   ├── deps.py                 # Dependency injection providers
+│   ├── schemas.py              # Pydantic request/response contracts
+│   └── routes/
+│       ├── health.py           # GET /health
+│       └── bulk.py             # Bulk upload, validate, status, list, resume, rollback, WS
+├── domain/
+│   ├── models.py               # BatchRecord, HospitalRowState, BatchStatus, RowStatus, ProgressEvent
+│   └── exceptions.py           # Typed AppError (400/404/409/413) & UpstreamAPIError
+├── services/
+│   ├── csv_validator.py        # Bounded read, UTF-8/BOM, header & row validation
+│   └── orchestrator.py         # Concurrency, retry/reconciliation, activation, resume, rollback
+├── clients/
+│   └── hospital_api.py         # Async httpx client with retry & upstream error classification
+└── storage/
+    ├── base.py                 # BatchStore Protocol
+    └── memory.py               # InMemoryBatchStore (per-batch locks, LRU/TTL, WS pub/sub)
+docs/
+└── TEST_SCENARIOS.md           # Tabular matrix of all tested scenarios
+tests/
+├── unit/                       # CSV validator, memory store, upstream client
+└── integration/                # Bulk upload, reconciliation, resume, rollback, polling, WS
+```
+
+### API Endpoints
+
+| Method & Path | Query Params | Status Codes | Purpose |
+|---|---|---|---|
+| `GET /health` | `check_upstream=false` | `200`, `503` | Service health (and optional upstream probe) |
+| `POST /hospitals/bulk/validate` | — | `200`, `413` | Pre-flight CSV validation without upstream calls |
+| `POST /hospitals/bulk` | `rollback_on_failure=false`, `async_mode=false` | `200`, `202`, `400`, `413` | Upload CSV, create staged hospitals, activate if all succeed |
+| `GET /hospitals/bulk` | `limit=50` | `200` | List recent batches |
+| `GET /hospitals/bulk/{batch_id}` | — | `200`, `404` | Poll live progress & per-row status |
+| `WS /hospitals/bulk/{batch_id}/ws` | — | `101` / `4404` | Push snapshot + live row/stage events until terminal state |
+| `POST /hospitals/bulk/{batch_id}/resume` | `async_mode=false` | `200`, `202`, `404`, `409` | Resume `partial_failure` or `activation_failed` batch |
+| `DELETE /hospitals/bulk/{batch_id}` | — | `200`, `404`, `409` | Rollback non-activated batch (`DELETE /hospitals/batch/{id}`) |
+
+### Batch State Machine
+
+```mermaid
+stateDiagram-v2
+    [*] --> pending
+    pending --> processing
+    processing --> activating: All rows created
+    activating --> completed: PATCH /activate OK
+    activating --> activation_failed: PATCH /activate failed
+    processing --> partial_failure: Row failed (rollback=false)
+    processing --> rolled_back: Row failed (rollback=true)
+    partial_failure --> processing: POST /resume
+    activation_failed --> activating: POST /resume
+    partial_failure --> rolled_back: DELETE /bulk/{id}
+    activation_failed --> rolled_back: DELETE /bulk/{id}
+```
+
+### Concurrency & Failure Handling
+
+- **Connection Pooling:** One `httpx.AsyncClient` lives for the entire app lifespan (`max_connections=30`, `max_keepalive_connections=20`, `read_timeout=30s` to cover the ~5.3s upstream delay + Render cold starts).
+- **Semaphore Ordering:** Each row acquires `batch_semaphore` then `global_semaphore` only around the HTTP call—never while sleeping on retry backoff, so retrying rows do not starve healthy rows.
+- **Per-Batch Locking:** `resume` and `rollback` acquire a per-batch `asyncio.Lock` and reject invalid state transitions with `409 Conflict`.
+- **Retry Classification & Duplicate Prevention:**
+  - `400` / `422` → **non-retryable**, fail row immediately.
+  - `ConnectError`, `ConnectTimeout`, `429`, `502`, `503`, `504` → **definite non-creation**, retry directly with exponential backoff + jitter (up to 3 attempts).
+  - `ReadTimeout`, `RemoteProtocolError`, `500` → **ambiguous** (upstream may have committed the row, and upstream has no idempotency key). Before retrying, acquire a per-batch reconciliation lock, fetch `GET /hospitals/batch/{batch_id}` (`404` treated as `[]`), match unclaimed upstream IDs by `(name, address, phone)`, and adopt the record instead of posting a duplicate.
+- **Activation Failure Recovery:** If all rows succeed but `PATCH /activate` fails after retries, the batch enters `activation_failed`. Calling `POST /resume` retries activation only—zero hospitals are recreated.
+
+### Scenarios Handled
+
+- **CSV Input:** UTF-8 BOM, case-insensitive/trimmed headers, optional or blank `phone` (normalized to `null`), blank trailing lines, empty file, invalid UTF-8, >1 MB file (`413`), 0 rows, >20 rows, missing/duplicate/unknown headers, whitespace-only `name`/`address`, extra row columns, single-pass collection of all row errors.
+- **Upstream & Distributed Failures:** Transient `503`/network errors, ambiguous `ReadTimeout` reconciliation, non-retryable `422`, partial batch failure (never activated), activation failure, auto-rollback, explicit rollback, idempotent `404` on upstream `GET`/`DELETE`, invalid state transitions (`409`), unknown batch (`404` / WS `4404`).
+
+For the full request/response test matrix, see [`docs/TEST_SCENARIOS.md`](docs/TEST_SCENARIOS.md).
+
+---
+
+## Configuration & Deployment
+
+Environment variables (defaults in [`.env.example`](.env.example)):
+
+| Variable | Default | Purpose |
 |---|---|---|
-| `UPSTREAM_BASE_URL` | `https://hospital-directory.onrender.com` | Upstream Hospital Directory API base URL |
-| `UPSTREAM_MAX_CONCURRENCY` | `10` | Max concurrent upstream `POST` calls per batch (`1..20`) |
-| `GLOBAL_MAX_CONCURRENCY` | `20` | Max concurrent upstream `POST` calls across all batches |
-| `UPSTREAM_READ_TIMEOUT_SECONDS` | `30.0` | Per-request read timeout (accounts for ~5.3s upstream delay + cold starts) |
+| `UPSTREAM_BASE_URL` | `https://hospital-directory.onrender.com` | Upstream API base URL |
+| `UPSTREAM_MAX_CONCURRENCY` | `10` | Per-batch concurrent `POST` limit (`1..20`) |
+| `GLOBAL_MAX_CONCURRENCY` | `20` | Cross-batch concurrent `POST` limit |
+| `UPSTREAM_READ_TIMEOUT_SECONDS` | `30.0` | Per-request read timeout |
 | `UPSTREAM_MAX_RETRIES` | `3` | Retry attempts for transient errors |
-| `MAX_HOSPITALS_PER_BATCH` | `20` | Hard CSV row limit |
-| `MAX_CSV_SIZE_BYTES` | `1048576` | Max CSV upload size (1 MB) |
+| `MAX_HOSPITALS_PER_BATCH` | `20` | Maximum CSV rows allowed |
+| `MAX_CSV_SIZE_BYTES` | `1048576` | Maximum upload size (1 MB) |
 
----
-
-## Deployment (Render)
-
-This repository includes a [`render.yaml`](render.yaml) Blueprint and production [`Dockerfile`](Dockerfile):
-
-1. Push this repository to GitHub/GitLab.
-2. In Render, click **New → Blueprint** (or **New → Web Service** using the Docker runtime) and select the repository.
-3. Keep **1 instance / 1 Uvicorn worker** while using in-memory batch state so polling, WebSocket, resume, and rollback requests always hit the same process (swap `InMemoryBatchStore` for a Redis-backed `BatchStore` implementation for multi-worker horizontal scaling).
+**Render:** Push to GitHub/GitLab and deploy via [`render.yaml`](render.yaml) (Docker runtime, `/health` check, single Uvicorn worker for in-memory state consistency).
