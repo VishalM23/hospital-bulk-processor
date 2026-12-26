@@ -26,27 +26,7 @@ Swagger UI: `http://localhost:8000/docs` · Test matrix: [`docs/TEST_SCENARIOS.m
 
 ## High-Level Design (HLD)
 
-```mermaid
-flowchart LR
-    Client["Client (REST / WebSocket)"]
-
-    subgraph Service["Hospital Bulk Processing System (FastAPI)"]
-        API["API Layer<br/>Routes & Schemas"]
-        Val["CSVValidator<br/>Upfront Parse & Rules"]
-        Orch["BatchOrchestrator<br/>Semaphore, Retries, Reconcile"]
-        Store["InMemoryBatchStore<br/>Locks, LRU/TTL, WS Pub/Sub"]
-        HTTP["HospitalDirectoryClient<br/>Shared httpx.AsyncClient"]
-    end
-
-    Upstream["Upstream Hospital Directory API<br/>(hospital-directory.onrender.com)"]
-
-    Client --> API
-    API --> Val
-    API --> Orch
-    Orch --> Store
-    Orch --> HTTP
-    HTTP --> Upstream
-```
+![High-Level Architecture](docs/hld_architecture.svg)
 
 ### Design Choices & Tradeoffs
 
@@ -87,6 +67,8 @@ app/
     ├── base.py                 # BatchStore Protocol
     └── memory.py               # InMemoryBatchStore (per-batch locks, LRU/TTL, WS pub/sub)
 docs/
+├── hld_architecture.svg        # High-level architecture diagram
+├── batch_state_machine.svg     # Batch lifecycle state machine diagram
 └── TEST_SCENARIOS.md           # Tabular matrix of all tested scenarios
 tests/
 ├── unit/                       # CSV validator, memory store, upstream client
@@ -108,20 +90,7 @@ tests/
 
 ### Batch State Machine
 
-```mermaid
-stateDiagram-v2
-    [*] --> pending
-    pending --> processing
-    processing --> activating: All rows created
-    activating --> completed: PATCH /activate OK
-    activating --> activation_failed: PATCH /activate failed
-    processing --> partial_failure: Row failed (rollback=false)
-    processing --> rolled_back: Row failed (rollback=true)
-    partial_failure --> processing: POST /resume
-    activation_failed --> activating: POST /resume
-    partial_failure --> rolled_back: DELETE /bulk/{id}
-    activation_failed --> rolled_back: DELETE /bulk/{id}
-```
+![Batch Lifecycle State Machine](docs/batch_state_machine.svg)
 
 ### Concurrency & Failure Handling
 

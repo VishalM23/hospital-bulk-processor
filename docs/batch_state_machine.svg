@@ -1,0 +1,74 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 270" width="920" height="270" font-family="ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif">
+  <defs>
+    <marker id="arrow2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#475569"/>
+    </marker>
+  </defs>
+
+  <rect x="0" y="0" width="920" height="270" rx="14" fill="#f8fafc" stroke="#e2e8f0" stroke-width="1.5"/>
+  <text x="24" y="30" font-size="13.5" font-weight="700" fill="#0f172a">Batch Lifecycle State Machine</text>
+
+  <!-- pending -->
+  <rect x="28" y="92" width="110" height="44" rx="8" fill="#ffffff" stroke="#64748b" stroke-width="1.6"/>
+  <text x="83" y="119" text-anchor="middle" font-size="12" font-weight="600" fill="#334155">pending</text>
+
+  <!-- processing -->
+  <rect x="190" y="92" width="122" height="44" rx="8" fill="#eff6ff" stroke="#3b82f6" stroke-width="1.8"/>
+  <text x="251" y="119" text-anchor="middle" font-size="12" font-weight="700" fill="#1d4ed8">processing</text>
+
+  <!-- activating -->
+  <rect x="430" y="54" width="122" height="44" rx="8" fill="#eef2ff" stroke="#6366f1" stroke-width="1.8"/>
+  <text x="491" y="81" text-anchor="middle" font-size="12" font-weight="700" fill="#3730a3">activating</text>
+
+  <!-- completed -->
+  <rect x="740" y="54" width="144" height="44" rx="8" fill="#ecfdf5" stroke="#10b981" stroke-width="2"/>
+  <text x="812" y="81" text-anchor="middle" font-size="12" font-weight="700" fill="#065f46">completed</text>
+
+  <!-- activation_failed -->
+  <rect x="430" y="136" width="142" height="44" rx="8" fill="#fef3c7" stroke="#f59e0b" stroke-width="1.8"/>
+  <text x="501" y="163" text-anchor="middle" font-size="12" font-weight="700" fill="#92400e">activation_failed</text>
+
+  <!-- partial_failure -->
+  <rect x="184" y="196" width="134" height="44" rx="8" fill="#fef2f2" stroke="#ef4444" stroke-width="1.8"/>
+  <text x="251" y="223" text-anchor="middle" font-size="12" font-weight="700" fill="#991b1b">partial_failure</text>
+
+  <!-- rolled_back -->
+  <rect x="740" y="196" width="144" height="44" rx="8" fill="#f1f5f9" stroke="#475569" stroke-width="1.8"/>
+  <text x="812" y="223" text-anchor="middle" font-size="12" font-weight="700" fill="#334155">rolled_back</text>
+
+  <!-- Transitions -->
+  <!-- pending -> processing -->
+  <line x1="138" y1="114" x2="188" y2="114" stroke="#475569" stroke-width="1.6" marker-end="url(#arrow2)"/>
+
+  <!-- processing -> activating -->
+  <path d="M 312 106 L 372 106 L 372 76 L 428 76" fill="none" stroke="#475569" stroke-width="1.6" marker-end="url(#arrow2)"/>
+  <text x="366" y="68" text-anchor="middle" font-size="10" fill="#475569">all rows created</text>
+
+  <!-- activating -> completed -->
+  <line x1="552" y1="76" x2="738" y2="76" stroke="#10b981" stroke-width="1.8" marker-end="url(#arrow2)"/>
+  <text x="645" y="68" text-anchor="middle" font-size="10" fill="#065f46">PATCH /activate OK</text>
+
+  <!-- activating -> activation_failed -->
+  <line x1="478" y1="98" x2="478" y2="134" stroke="#f59e0b" stroke-width="1.6" marker-end="url(#arrow2)"/>
+  <text x="444" y="121" text-anchor="end" font-size="10" fill="#92400e">activate failed</text>
+
+  <!-- activation_failed -> activating (resume) -->
+  <line x1="518" y1="136" x2="518" y2="100" stroke="#6366f1" stroke-width="1.5" stroke-dasharray="4 3" marker-end="url(#arrow2)"/>
+  <text x="526" y="121" font-size="10" fill="#4338ca">POST /resume</text>
+
+  <!-- processing -> partial_failure -->
+  <line x1="236" y1="136" x2="236" y2="194" stroke="#ef4444" stroke-width="1.6" marker-end="url(#arrow2)"/>
+  <text x="228" y="170" text-anchor="end" font-size="10" fill="#991b1b">row failed</text>
+
+  <!-- partial_failure -> processing (resume) -->
+  <line x1="266" y1="196" x2="266" y2="138" stroke="#3b82f6" stroke-width="1.5" stroke-dasharray="4 3" marker-end="url(#arrow2)"/>
+  <text x="274" y="170" font-size="10" fill="#1d4ed8">POST /resume</text>
+
+  <!-- partial_failure -> rolled_back -->
+  <line x1="318" y1="218" x2="738" y2="218" stroke="#475569" stroke-width="1.6" marker-end="url(#arrow2)"/>
+  <text x="530" y="211" text-anchor="middle" font-size="10" fill="#475569">DELETE /bulk/{id}  or  rollback_on_failure=true</text>
+
+  <!-- activation_failed -> rolled_back -->
+  <path d="M 572 158 L 812 158 L 812 194" fill="none" stroke="#475569" stroke-width="1.5" marker-end="url(#arrow2)"/>
+  <text x="692" y="151" text-anchor="middle" font-size="10" fill="#475569">DELETE /bulk/{id}</text>
+</svg>

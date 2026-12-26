@@ -1,0 +1,77 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 400" width="960" height="400" font-family="ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif">
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#475569"/>
+    </marker>
+    <filter id="shadow" x="-5%" y="-5%" width="110%" height="115%">
+      <feDropShadow dx="0" dy="2" stdDeviation="3" flood-color="#0f172a" flood-opacity="0.07"/>
+    </filter>
+  </defs>
+
+  <!-- Canvas background -->
+  <rect x="0" y="0" width="960" height="400" rx="14" fill="#f8fafc" stroke="#e2e8f0" stroke-width="1.5"/>
+
+  <!-- Title -->
+  <text x="28" y="34" font-size="14" font-weight="700" fill="#0f172a">Hospital Bulk Processing System — High-Level Architecture</text>
+
+  <!-- Client Box -->
+  <rect x="28" y="155" width="144" height="90" rx="10" fill="#ffffff" stroke="#3b82f6" stroke-width="2" filter="url(#shadow)"/>
+  <text x="100" y="193" text-anchor="middle" font-size="13" font-weight="700" fill="#1e3a8a">Client</text>
+  <text x="100" y="213" text-anchor="middle" font-size="11" fill="#475569">REST / WebSocket</text>
+  <text x="100" y="229" text-anchor="middle" font-size="10.5" fill="#64748b">CSV Upload · Poll · WS</text>
+
+  <!-- FastAPI Service Container -->
+  <rect x="218" y="54" width="510" height="318" rx="12" fill="#eff6ff" stroke="#93c5fd" stroke-width="1.5" stroke-dasharray="6 4"/>
+  <text x="236" y="78" font-size="12" font-weight="700" fill="#1d4ed8">Hospital Bulk Processing Service (FastAPI · Async)</text>
+
+  <!-- API Layer -->
+  <rect x="242" y="155" width="128" height="90" rx="9" fill="#ffffff" stroke="#60a5fa" stroke-width="1.5" filter="url(#shadow)"/>
+  <text x="306" y="191" text-anchor="middle" font-size="12.5" font-weight="700" fill="#0f172a">API Layer</text>
+  <text x="306" y="210" text-anchor="middle" font-size="10.5" fill="#475569">Routes &amp; Schemas</text>
+  <text x="306" y="226" text-anchor="middle" font-size="10" fill="#64748b">/bulk · /validate · /ws</text>
+
+  <!-- CSVValidator -->
+  <rect x="412" y="96" width="144" height="68" rx="9" fill="#ffffff" stroke="#10b981" stroke-width="1.5" filter="url(#shadow)"/>
+  <text x="484" y="124" text-anchor="middle" font-size="12" font-weight="700" fill="#065f46">CSVValidator</text>
+  <text x="484" y="143" text-anchor="middle" font-size="10.5" fill="#475569">UTF-8/BOM · ≤20 rows</text>
+
+  <!-- BatchOrchestrator -->
+  <rect x="412" y="182" width="144" height="84" rx="9" fill="#ffffff" stroke="#6366f1" stroke-width="1.8" filter="url(#shadow)"/>
+  <text x="484" y="210" text-anchor="middle" font-size="12" font-weight="700" fill="#312e81">BatchOrchestrator</text>
+  <text x="484" y="228" text-anchor="middle" font-size="10.5" fill="#475569">Semaphore(10) · Retries</text>
+  <text x="484" y="244" text-anchor="middle" font-size="10.5" fill="#475569">Reconcile · Resume</text>
+
+  <!-- InMemoryBatchStore -->
+  <rect x="412" y="286" width="144" height="68" rx="9" fill="#ffffff" stroke="#f59e0b" stroke-width="1.5" filter="url(#shadow)"/>
+  <text x="484" y="313" text-anchor="middle" font-size="12" font-weight="700" fill="#92400e">InMemoryBatchStore</text>
+  <text x="484" y="332" text-anchor="middle" font-size="10.5" fill="#475569">Locks · LRU/TTL · Pub/Sub</text>
+
+  <!-- HospitalDirectoryClient -->
+  <rect x="590" y="182" width="122" height="84" rx="9" fill="#ffffff" stroke="#0284c7" stroke-width="1.5" filter="url(#shadow)"/>
+  <text x="651" y="210" text-anchor="middle" font-size="11.5" font-weight="700" fill="#0c4a6e">HospitalClient</text>
+  <text x="651" y="228" text-anchor="middle" font-size="10.5" fill="#475569">httpx.AsyncClient</text>
+  <text x="651" y="244" text-anchor="middle" font-size="10" fill="#64748b">Connection Pool</text>
+
+  <!-- Upstream API Box -->
+  <rect x="774" y="155" width="158" height="90" rx="10" fill="#ffffff" stroke="#0f172a" stroke-width="2" filter="url(#shadow)"/>
+  <text x="853" y="189" text-anchor="middle" font-size="12.5" font-weight="700" fill="#0f172a">Hospital Directory</text>
+  <text x="853" y="207" text-anchor="middle" font-size="11" fill="#475569">Upstream FastAPI</text>
+  <text x="853" y="224" text-anchor="middle" font-size="10" fill="#64748b">POST · GET · PATCH · DEL</text>
+
+  <!-- Arrows -->
+  <!-- Client -> API -->
+  <line x1="172" y1="200" x2="240" y2="200" stroke="#475569" stroke-width="1.8" marker-end="url(#arrow)"/>
+  <!-- API -> CSVValidator -->
+  <path d="M 370 180 L 392 180 L 392 130 L 410 130" fill="none" stroke="#475569" stroke-width="1.6" marker-end="url(#arrow)"/>
+  <!-- API -> Orchestrator -->
+  <path d="M 370 212 L 410 212" fill="none" stroke="#475569" stroke-width="1.6" marker-end="url(#arrow)"/>
+  <!-- Orchestrator -> Store -->
+  <line x1="484" y1="266" x2="484" y2="284" stroke="#475569" stroke-width="1.6" marker-end="url(#arrow)"/>
+  <!-- Orchestrator -> Client -->
+  <line x1="556" y1="224" x2="588" y2="224" stroke="#475569" stroke-width="1.6" marker-end="url(#arrow)"/>
+  <!-- Client -> Upstream -->
+  <line x1="712" y1="224" x2="772" y2="224" stroke="#475569" stroke-width="1.8" marker-end="url(#arrow)"/>
+  <!-- Store -> API (WS events) -->
+  <path d="M 412 320 L 306 320 L 306 247" fill="none" stroke="#f59e0b" stroke-width="1.4" stroke-dasharray="4 3" marker-end="url(#arrow)"/>
+  <text x="358" y="313" text-anchor="middle" font-size="9.5" fill="#b45309">WS events</text>
+</svg>
