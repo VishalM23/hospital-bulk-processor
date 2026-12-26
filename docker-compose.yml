@@ -1,0 +1,19 @@
+services:
+  hospital-bulk-processor:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    ports:
+      - "8000:8000"
+    environment:
+      UPSTREAM_BASE_URL: https://hospital-directory.onrender.com
+      UPSTREAM_MAX_CONCURRENCY: "10"
+      GLOBAL_MAX_CONCURRENCY: "20"
+      UPSTREAM_READ_TIMEOUT_SECONDS: "30.0"
+      LOG_LEVEL: INFO
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health')"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
