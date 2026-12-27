@@ -39,7 +39,8 @@ class Settings(BaseSettings):
     max_stored_batches: int = Field(default=500, ge=10)
     batch_ttl_seconds: int = Field(default=86400, ge=60)
 
-    # Logging
+    # CORS & Logging
+    cors_allow_origins: list[str] = Field(default_factory=lambda: ["*"])
     log_level: str = "INFO"
 
 

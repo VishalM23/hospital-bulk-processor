@@ -54,9 +54,11 @@ class UpstreamAPIError(Exception):
         status_code: int | None = None,
         retryable: bool = False,
         ambiguous: bool = False,
+        retry_after: float | None = None,
     ) -> None:
         super().__init__(message)
         self.message = message
         self.status_code = status_code
         self.retryable = retryable
         self.ambiguous = ambiguous
+        self.retry_after = retry_after

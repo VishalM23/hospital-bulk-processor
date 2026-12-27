@@ -156,3 +156,150 @@ async def test_ambiguous_timeout_reconciles_without_duplicate_post(
     # Crucially, only 2 POSTs were ever made — reconciliation recovered
     # Timeout Hospital without duplicating it.
     assert call_count == 2
+
+
+@respx.mock
+async def test_bounded_concurrency_respects_semaphore_limit() -> None:
+    import asyncio
+
+    from app.config import Settings
+    from app.main import create_app
+
+    in_flight = 0
+    peak_in_flight = 0
+    next_id = 900
+
+    async def slow_create(request: httpx.Request) -> httpx.Response:
+        nonlocal in_flight, peak_in_flight, next_id
+        in_flight += 1
+        peak_in_flight = max(peak_in_flight, in_flight)
+        try:
+            await asyncio.sleep(0.02)
+            next_id += 1
+            data = json.loads(request.content)
+            return httpx.Response(
+                200,
+                json={
+                    "id": next_id,
+                    "name": data["name"],
+                    "address": data["address"],
+                    "phone": data.get("phone"),
+                    "creation_batch_id": data["creation_batch_id"],
+                    "active": False,
+                },
+            )
+        finally:
+            in_flight -= 1
+
+    respx.post(f"{UPSTREAM_URL}/hospitals/").mock(side_effect=slow_create)
+    respx.patch(url__regex=rf"{UPSTREAM_URL}/hospitals/batch/.+/activate").mock(
+        return_value=httpx.Response(200, json={"activated_count": 12, "message": "Activated 12"})
+    )
+
+    cfg = Settings(
+        upstream_base_url=UPSTREAM_URL,
+        upstream_max_concurrency=3,
+        global_max_concurrency=10,
+        upstream_retry_base_delay_seconds=0.0,
+    )
+    upstream_http = httpx.AsyncClient(base_url=UPSTREAM_URL)
+    app = create_app(cfg, http_client=upstream_http)
+    try:
+        async with app.router.lifespan_context(app):
+            transport = httpx.ASGITransport(app=app)
+            async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as cli:
+                lines = ["name,address"] + [f"Conc {i},{i} St" for i in range(1, 13)]
+                resp = await cli.post(
+                    "/hospitals/bulk",
+                    files={"file": ("conc.csv", "\n".join(lines).encode("utf-8"), "text/csv")},
+                )
+                assert resp.status_code == 200
+                assert resp.json()["processed_hospitals"] == 12
+                assert 1 < peak_in_flight <= 3
+    finally:
+        await upstream_http.aclose()
+
+
+@respx.mock
+async def test_duplicate_sibling_ambiguous_timeout_reconciles_distinct_ids(
+    api_client: httpx.AsyncClient,
+) -> None:
+    import asyncio
+
+    created_upstream: list[dict] = []
+    post_calls = 0
+
+    async def handle_create(request: httpx.Request) -> httpx.Response:
+        nonlocal post_calls
+        post_calls += 1
+        call_num = post_calls
+        data = json.loads(request.content)
+        rec = {
+            "id": 600 + call_num,
+            "name": data["name"],
+            "address": data["address"],
+            "phone": data.get("phone"),
+            "creation_batch_id": data["creation_batch_id"],
+            "active": False,
+        }
+        created_upstream.append(rec)
+        if call_num == 1:
+            # Sibling 1 stays in-flight slightly longer while sibling 2 hits ReadTimeout.
+            await asyncio.sleep(0.03)
+            return httpx.Response(200, json=rec)
+        raise httpx.ReadTimeout("timed out after commit")
+
+    respx.post(f"{UPSTREAM_URL}/hospitals/").mock(side_effect=handle_create)
+    respx.get(url__regex=rf"{UPSTREAM_URL}/hospitals/batch/.+").mock(
+        side_effect=lambda _req: httpx.Response(200, json=created_upstream)
+    )
+    respx.patch(url__regex=rf"{UPSTREAM_URL}/hospitals/batch/.+/activate").mock(
+        return_value=httpx.Response(200, json={"activated_count": 2, "message": "Activated 2"})
+    )
+
+    csv_bytes = (
+        b"name,address,phone\n"
+        b"Twin Hospital,100 Twin St,555-0000\n"
+        b"Twin Hospital,100 Twin St,555-0000\n"
+    )
+    resp = await api_client.post(
+        "/hospitals/bulk",
+        files={"file": ("twins.csv", csv_bytes, "text/csv")},
+    )
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["status"] == "completed"
+    assert body["batch_activated"] is True
+    assert post_calls == 2
+    ids = {h["hospital_id"] for h in body["hospitals"]}
+    assert ids == {601, 602}
+
+
+async def test_payload_too_large_413_and_request_id_and_cors() -> None:
+    from app.config import Settings
+    from app.main import create_app
+
+    cfg = Settings(upstream_base_url=UPSTREAM_URL, max_csv_size_bytes=1024)
+    upstream_http = httpx.AsyncClient(base_url=UPSTREAM_URL)
+    app = create_app(cfg, http_client=upstream_http)
+    try:
+        async with app.router.lifespan_context(app):
+            transport = httpx.ASGITransport(app=app)
+            async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as cli:
+                big_csv = b"name,address\n" + (b"Hospital,123 Main St\n" * 100)
+                r1 = await cli.post(
+                    "/hospitals/bulk",
+                    files={"file": ("big.csv", big_csv, "text/csv")},
+                    headers={"X-Request-ID": "req-123", "Origin": "https://example.com"},
+                )
+                assert r1.status_code == 413
+                assert r1.headers["x-request-id"] == "req-123"
+                assert r1.headers["access-control-allow-origin"] == "*"
+
+                r2 = await cli.post(
+                    "/hospitals/bulk/validate",
+                    files={"file": ("big.csv", big_csv, "text/csv")},
+                )
+                assert r2.status_code == 413
+    finally:
+        await upstream_http.aclose()

@@ -98,3 +98,48 @@ def test_websocket_progress_stream_and_unknown_batch(test_settings: Settings) ->
             assert snapshot["event_type"] == "snapshot"
             assert snapshot["status"] == "completed"
             assert snapshot["batch_activated"] is True
+
+
+@respx.mock
+def test_websocket_streams_live_incremental_events(test_settings: Settings) -> None:
+    async def delayed_create(request: httpx.Request) -> httpx.Response:
+        await asyncio.sleep(0.05)
+        data = json.loads(request.content)
+        return httpx.Response(
+            200,
+            json={
+                "id": 901,
+                "name": data["name"],
+                "address": data["address"],
+                "phone": None,
+                "creation_batch_id": data["creation_batch_id"],
+                "active": False,
+            },
+        )
+
+    respx.post(f"{UPSTREAM_URL}/hospitals/").mock(side_effect=delayed_create)
+    respx.patch(url__regex=rf"{UPSTREAM_URL}/hospitals/batch/.+/activate").mock(
+        return_value=httpx.Response(200, json={"activated_count": 2, "message": "Activated 2"})
+    )
+
+    app = create_app(test_settings)
+    with TestClient(app) as client:
+        resp = client.post(
+            "/hospitals/bulk?async_mode=true",
+            files={"file": ("live.csv", b"name,address\nLive 1,1 St\nLive 2,2 St\n", "text/csv")},
+        )
+        assert resp.status_code == 202
+        batch_id = resp.json()["batch_id"]
+
+        events: list[str] = []
+        with client.websocket_connect(f"/hospitals/bulk/{batch_id}/ws") as ws:
+            while True:
+                msg = ws.receive_json()
+                events.append(msg["event_type"])
+                if msg["event_type"] == "batch_completed":
+                    break
+
+        assert events[0] == "snapshot"
+        assert "row_created" in events
+        assert "batch_activating" in events
+        assert events[-1] == "batch_completed"

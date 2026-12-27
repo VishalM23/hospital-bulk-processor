@@ -13,7 +13,7 @@ from app.domain.models import (
 
 
 class InMemoryBatchStore:
-    """Thread/async-safe in-memory batch store with LRU/TTL eviction and WS pub/sub."""
+    """Asyncio-safe (single event loop) in-memory batch store with LRU/TTL eviction & WS pub/sub."""
 
     def __init__(self, max_batches: int = 500, ttl_seconds: int = 86400) -> None:
         self._max_batches = max_batches

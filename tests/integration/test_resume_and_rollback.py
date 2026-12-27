@@ -177,3 +177,55 @@ async def test_rollback_on_failure_and_explicit_rollback(api_client: httpx.Async
     # Unknown batch returns 404
     missing = await api_client.get(f"/hospitals/bulk/{uuid4()}")
     assert missing.status_code == 404
+
+
+@respx.mock
+async def test_concurrent_resume_requests_are_serialized_by_batch_lock(
+    api_client: httpx.AsyncClient,
+) -> None:
+    import asyncio
+
+    fail_second = True
+    created_upstream: list[dict] = []
+    next_id = 850
+
+    async def handle_create(request: httpx.Request) -> httpx.Response:
+        nonlocal next_id
+        data = json.loads(request.content)
+        if data["name"] == "Flaky" and fail_second:
+            return httpx.Response(503, json={"detail": "down"})
+        await asyncio.sleep(0.03)
+        next_id += 1
+        rec = {
+            "id": next_id,
+            "name": data["name"],
+            "address": data["address"],
+            "phone": None,
+            "creation_batch_id": data["creation_batch_id"],
+            "active": False,
+        }
+        created_upstream.append(rec)
+        return httpx.Response(200, json=rec)
+
+    respx.post(f"{UPSTREAM_URL}/hospitals/").mock(side_effect=handle_create)
+    respx.get(url__regex=rf"{UPSTREAM_URL}/hospitals/batch/.+").mock(
+        side_effect=lambda _req: httpx.Response(200, json=created_upstream)
+    )
+    respx.patch(url__regex=rf"{UPSTREAM_URL}/hospitals/batch/.+/activate").mock(
+        return_value=httpx.Response(200, json={"activated_count": 2, "message": "Activated 2"})
+    )
+
+    resp = await api_client.post(
+        "/hospitals/bulk",
+        files={"file": ("race.csv", b"name,address\nGood,1 St\nFlaky,2 St\n", "text/csv")},
+    )
+    batch_id = resp.json()["batch_id"]
+    assert resp.json()["status"] == "partial_failure"
+
+    fail_second = False
+    r1, r2 = await asyncio.gather(
+        api_client.post(f"/hospitals/bulk/{batch_id}/resume"),
+        api_client.post(f"/hospitals/bulk/{batch_id}/resume"),
+    )
+    assert sorted([r1.status_code, r2.status_code]) == [200, 409]
+    assert len(created_upstream) == 2

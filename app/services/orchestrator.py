@@ -1,12 +1,12 @@
 import asyncio
 import logging
-import random
 import time
 from collections import defaultdict
 from typing import Any
 from uuid import UUID, uuid4
 
 from app.clients.hospital_api import HospitalDirectoryClient, UpstreamHospital
+from app.clients.retry import compute_backoff_seconds
 from app.domain.exceptions import (
     BatchNotFoundError,
     BatchStateConflictError,
@@ -47,13 +47,6 @@ class BatchOrchestrator:
         self._max_retries = max_retries
         self._retry_base_delay = retry_base_delay
         self._background_tasks: set[asyncio.Task[Any]] = set()
-
-    def _backoff_seconds(self, attempt: int) -> float:
-        if self._retry_base_delay <= 0:
-            return 0.0
-        base = self._retry_base_delay * (2 ** (attempt - 1))
-        jitter = random.uniform(0.0, base * 0.25)
-        return base + jitter
 
     def _publish(
         self,
@@ -201,8 +194,31 @@ class BatchOrchestrator:
             self._publish(batch, "batch_rolled_back")
             return batch, int(result.deleted_count or 0)
 
-    async def _reconcile_with_upstream(self, batch: BatchRecord) -> int:
-        """Sync local row state with upstream records to prevent duplicate creations."""
+    def _has_inflight_duplicate_sibling(
+        self, batch: BatchRecord, target_row: HospitalRowState
+    ) -> bool:
+        fp = target_row.fingerprint()
+        return any(
+            other is not target_row
+            and other.status == RowStatus.CREATING
+            and other.fingerprint() == fp
+            for other in batch.rows
+        )
+
+    async def _reconcile_with_upstream(
+        self,
+        batch: BatchRecord,
+        *,
+        target_row: HospitalRowState | None = None,
+    ) -> int:
+        """Sync local row state with upstream records to prevent duplicate creations.
+
+        When `target_row` is specified (mid-flight reconciliation), only that row is
+        reconciled and only when no sibling row with the same fingerprint is in-flight.
+        """
+        if target_row is not None and self._has_inflight_duplicate_sibling(batch, target_row):
+            return 0
+
         upstream_items = await self._client.get_batch_hospitals(batch.batch_id)
         if not upstream_items:
             return 0
@@ -215,9 +231,12 @@ class BatchOrchestrator:
             if item.id not in claimed_ids:
                 unclaimed_by_fp[item.fingerprint()].append(item)
 
+        rows_to_check = [target_row] if target_row is not None else batch.rows
         recovered = 0
-        for row in batch.rows:
+        for row in rows_to_check:
             if row.hospital_id is not None:
+                continue
+            if target_row is None and row.status == RowStatus.CREATING:
                 continue
             candidates = unclaimed_by_fp.get(row.fingerprint())
             if candidates:
@@ -237,6 +256,7 @@ class BatchOrchestrator:
         row: HospitalRowState,
         batch_semaphore: asyncio.Semaphore,
         reconcile_lock: asyncio.Lock,
+        deferred_ambiguous: set[int],
     ) -> None:
         row.status = RowStatus.CREATING
         row.error = None
@@ -259,11 +279,16 @@ class BatchOrchestrator:
                 return
             except UpstreamAPIError as exc:
                 if exc.ambiguous:
-                    # Server may have committed the record before timeout/disconnect.
                     async with reconcile_lock:
+                        if self._has_inflight_duplicate_sibling(batch, row):
+                            # Defer until in-flight duplicate siblings finish to avoid stealing IDs.
+                            row.status = RowStatus.PENDING
+                            row.error = exc.message
+                            deferred_ambiguous.add(row.row)
+                            return
                         if row.hospital_id is None:
                             try:
-                                await self._reconcile_with_upstream(batch)
+                                await self._reconcile_with_upstream(batch, target_row=row)
                             except UpstreamAPIError as rec_exc:
                                 logger.warning(
                                     "Reconciliation failed for batch %s row %d: %s",
@@ -283,7 +308,11 @@ class BatchOrchestrator:
                     self._publish(batch, "row_failed", latest_row=row)
                     return
 
-                delay = self._backoff_seconds(attempt)
+                delay = compute_backoff_seconds(
+                    self._retry_base_delay,
+                    attempt,
+                    retry_after=exc.retry_after,
+                )
                 logger.info(
                     "Retrying batch %s row %d (attempt %d/%d) after %.2fs: %s",
                     batch.batch_id,
@@ -331,12 +360,40 @@ class BatchOrchestrator:
 
         if rows_to_process:
             batch_semaphore = asyncio.Semaphore(self._max_concurrency)
+            deferred_ambiguous: set[int] = set()
             await asyncio.gather(
                 *(
-                    self._process_single_row(batch, row, batch_semaphore, reconcile_lock)
+                    self._process_single_row(
+                        batch, row, batch_semaphore, reconcile_lock, deferred_ambiguous
+                    )
                     for row in rows_to_process
                 )
             )
+
+            # Safe post-gather reconciliation for any duplicate siblings that timed out mid-flight.
+            if deferred_ambiguous:
+                try:
+                    recovered = await self._reconcile_with_upstream(batch)
+                    if recovered > 0:
+                        self._store.update(batch)
+                        self._publish(batch, "batch_reconciled")
+                except UpstreamAPIError as exc:
+                    logger.warning(
+                        "Post-gather reconciliation failed for batch %s: %s",
+                        batch.batch_id,
+                        exc.message,
+                    )
+                still_pending = [
+                    r for r in batch.rows if r.row in deferred_ambiguous and r.hospital_id is None
+                ]
+                if still_pending:
+                    # Process any still-uncreated duplicate rows sequentially so they never race.
+                    seq_sem = asyncio.Semaphore(1)
+                    noop_deferred: set[int] = set()
+                    for row in still_pending:
+                        await self._process_single_row(
+                            batch, row, seq_sem, reconcile_lock, noop_deferred
+                        )
 
         if batch.failed_hospitals == 0 and batch.processed_hospitals == batch.total_hospitals:
             batch.status = BatchStatus.ACTIVATING

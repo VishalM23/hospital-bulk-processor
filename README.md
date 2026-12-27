@@ -38,6 +38,7 @@ Swagger UI: `http://localhost:8000/docs` · Test matrix: [`docs/TEST_SCENARIOS.m
 | **State Storage** | `BatchStore` Protocol + `InMemoryBatchStore` (LRU/TTL) | Zero external infra for single-instance deployment; bounded memory (500 batches / 24h TTL). | State is lost on restart and requires 1 worker; swap in Redis/Postgres via `BatchStore` for multi-worker scaling. |
 | **Partial Failure Policy** | Keep batch inactive by default + explicit `DELETE` rollback + `?rollback_on_failure=true` | Enables `POST /resume` without losing already-created rows, while supporting strict auto-rollback when desired. | Staged inactive rows remain upstream until resumed or rolled back. |
 | **Header Validation** | Reject unknown CSV columns strictly (`400`) | Catches typos like `adress` or `phone_number` immediately before hitting upstream. | Callers must trim extra metadata columns before upload. |
+| **Partial-Failure HTTP Status** | Return `200 OK` with `status: "partial_failure"` and row-level errors | Keeps one consistent response contract matching the assignment's summary schema. | Callers must inspect `batch_activated` / `failed_hospitals` rather than HTTP status alone (vs `207`/`502`). |
 
 ---
 
@@ -62,7 +63,8 @@ app/
 │   ├── csv_validator.py        # Bounded read, UTF-8/BOM, header & row validation
 │   └── orchestrator.py         # Concurrency, retry/reconciliation, activation, resume, rollback
 ├── clients/
-│   └── hospital_api.py         # Async httpx client with retry & upstream error classification
+│   ├── hospital_api.py         # Async httpx client with shared retry & error classification
+│   └── retry.py                # Shared exponential backoff + jitter & Retry-After parser
 └── storage/
     ├── base.py                 # BatchStore Protocol
     └── memory.py               # InMemoryBatchStore (per-batch locks, LRU/TTL, WS pub/sub)
@@ -99,8 +101,9 @@ tests/
 - **Per-Batch Locking:** `resume` and `rollback` acquire a per-batch `asyncio.Lock` and reject invalid state transitions with `409 Conflict`.
 - **Retry Classification & Duplicate Prevention:**
   - `400` / `422` → **non-retryable**, fail row immediately.
-  - `ConnectError`, `ConnectTimeout`, `429`, `502`, `503`, `504` → **definite non-creation**, retry directly with exponential backoff + jitter (up to 3 attempts).
-  - `ReadTimeout`, `RemoteProtocolError`, `500` → **ambiguous** (upstream may have committed the row, and upstream has no idempotency key). Before retrying, acquire a per-batch reconciliation lock, fetch `GET /hospitals/batch/{batch_id}` (`404` treated as `[]`), match unclaimed upstream IDs by `(name, address, phone)`, and adopt the record instead of posting a duplicate.
+  - `ConnectError`, `ConnectTimeout`, `429`, `502`, `503`, `504` → **definite non-creation**, retry directly with exponential backoff + jitter (respecting `Retry-After` headers, up to 3 attempts).
+  - `ReadTimeout`, `RemoteProtocolError`, `500` → **ambiguous** (upstream may have committed the row, and upstream has no idempotency key). Before retrying, reconcile against `GET /hospitals/batch/{batch_id}` (`404` treated as `[]`) by `(name, address, phone)`. If an identical sibling row is still in-flight, reconciliation is deferred until `asyncio.gather` finishes so sibling IDs are never stolen.
+- **Observability & CORS:** Every request receives an `X-Request-ID` header (propagated or generated) with structured timing logs, and `CORSMiddleware` is enabled for browser-based API clients.
 - **Activation Failure Recovery:** If all rows succeed but `PATCH /activate` fails after retries, the batch enters `activation_failed`. Calling `POST /resume` retries activation only—zero hospitals are recreated.
 
 ### Scenarios Handled

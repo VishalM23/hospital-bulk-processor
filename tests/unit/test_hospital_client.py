@@ -5,6 +5,7 @@ import pytest
 import respx
 
 from app.clients.hospital_api import HospitalDirectoryClient
+from app.clients.retry import compute_backoff_seconds, parse_retry_after
 from app.domain.exceptions import UpstreamAPIError
 
 BASE_URL = "https://hospital-directory.test"
@@ -88,3 +89,16 @@ async def test_batch_get_activate_delete_behaviors() -> None:
 
         deleted = await client.delete_batch(batch_id)
         assert deleted.deleted_count == 0
+
+
+def test_retry_after_parsing_and_backoff() -> None:
+    assert parse_retry_after("5") == 5.0
+    assert parse_retry_after("0") == 0.0
+    assert parse_retry_after("-3") == 0.0
+    assert parse_retry_after("invalid-date") is None
+    assert parse_retry_after(None) is None
+
+    delay = compute_backoff_seconds(0.5, attempt=1, retry_after=4.0, max_delay=10.0)
+    assert delay == 4.0
+    capped = compute_backoff_seconds(0.5, attempt=1, retry_after=99.0, max_delay=10.0)
+    assert capped == 10.0
