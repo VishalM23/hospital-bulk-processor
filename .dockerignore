@@ -6,6 +6,5 @@ __pycache__/
 .ruff_cache/
 .git/
 .env
-Senior_Python_Developer_Assignment.pdf
-ASSIGNMENT.md
+_local/
 tests/

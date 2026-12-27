@@ -12,5 +12,4 @@ build/
 *.egg-info/
 .env
 .DS_Store
-ASSIGNMENT.md
-Senior_Python_Developer_Assignment.pdf
+_local/
